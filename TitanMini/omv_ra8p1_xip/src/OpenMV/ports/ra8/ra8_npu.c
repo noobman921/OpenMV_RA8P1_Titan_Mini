@@ -68,9 +68,20 @@
 #define OMV_ML_MRAM_START    (0x02000000UL)
 #define OMV_ML_MRAM_LENGTH   (0x00100000UL)
 
-/* 小于这个尺寸的模型仍允许进 SRAM：权重本身就小，占不了多少地方，
- * 而 SRAM 上的权重读取更快。阈值与 Titan 一致（titan_ml_memory.c:15）。 */
-#define OMV_ML_LARGE_MODEL_BYTES (128U * 1024U)
+/* 模型权重放内部 SRAM 的上限；超过这个尺寸的模型才钉到 SDRAM。
+ *
+ * 为什么从 128KB 调到 512KB（SRAM 分区方向的单方向改动）：
+ *   · 1MB 的 arena 静态池已经固定从 SRAM 切走，arena 不再需要在 GC 堆里抢
+ *     SRAM —— 上面那段"大模型必须给 arena 让位"的前提已经不存在；
+ *   · 权重由 NPU 每个推理按需流式读取（DMA 绕过 CPU cache）。本文件顶部实测
+ *     SDRAM 上 NPU 有效带宽 ≈ 76 MB/s、SRAM ≈ 194 MB/s，权重越大受益越明显；
+ *   · 权重分配在 GC 的 SRAM 区（0x22123860 起，SRAM2/SRAM3），arena 池在
+ *     SRAM0/SRAM1（尾部少量在 SRAM2），NPU 读权重与读写特征图尽量走不同
+ *     bank，可并行访问；
+ *   · 代价是 MicroPython 可用的 GC SRAM 变少（约 700KB 里分走模型大小），
+ *     按 knowledge.md 的要求"GC 性能作为牺牲品"，优先保证推理。
+ * 放不下的模型（>512KB，如 YOLOv8n 2.2MB、palm 1.3MB）仍钉 SDRAM。 */
+#define OMV_ML_LARGE_MODEL_BYTES (512U * 1024U)
 
 static int omv_ml_region_contains(uintptr_t base, size_t length, uintptr_t p, size_t size) {
     return p >= base && size <= length && p - base <= length - size;
@@ -173,15 +184,31 @@ static void *omv_ml_alloc_sdram_try(size_t size) {
 
 /* 模型数据（权重 + 图结构）的分配入口，由 py_ml.c 调用。
  *
- * 大模型必须让出 SRAM：SRAM 只有 1.69MB，装不下「1.25MB 权重 + 0.89MB arena」，
- * 谁先抢到谁留下。而 arena 装特征图、一次推理要搬几十 MB，落到 SDRAM 会慢 2.5 倍；
- * 权重是只读、按需流式读的，放 SDRAM 代价很小。所以由这里强制大模型进 SDRAM，
- * 把 SRAM 完整留给 arena —— 结果不再依赖 GC 游标/碎片/回收时机。 */
+ * 分工（2026-11 起，arena 已有独立静态池）：
+ *   · size < 512KB：权重优先放 GC 的 SRAM 区（NPU 流式读更快，且与 arena 的
+ *     SRAM0/SRAM1 不同 bank）。用 omv_ml_alloc_sram_try() 显式钉在 SRAM，
+ *     失败（碎片/空间不足）再退回 m_malloc_maybe()（可能落 SDRAM）。
+ *   · size >= 512KB：放不进 SRAM 的模型（YOLOv8n 2.2MB 等）钉到 SDRAM 区。
+ * 指针落错区一律按失败处理，宁可退回也不接受"以为在 SRAM"。 */
 void *omv_ml_model_alloc(size_t size) {
     if (size > SIZE_MAX - MICROPY_BYTES_PER_GC_BLOCK) {
         return NULL;
     }
     if (size < OMV_ML_LARGE_MODEL_BYTES) {
+#if MICROPY_GC_SPLIT_HEAP
+        if (!gc_is_locked()) {
+            // 与 gc_alloc 的回收策略保持一致：尊重 gc.disable()，失败时最多回收一次。
+            int collected = !MP_STATE_MEM(gc_auto_collect_enabled);
+            void *sram = omv_ml_alloc_sram_try(size);
+            if (!sram && !collected && MP_STATE_MEM(gc_auto_collect_enabled)) {
+                gc_collect();
+                sram = omv_ml_alloc_sram_try(size);
+            }
+            if (sram) {
+                return sram;
+            }
+        }
+#endif
         return m_malloc_maybe(size);
     }
 #if MICROPY_GC_SPLIT_HEAP
@@ -224,12 +251,40 @@ extern uint8_t _ml_arena_pool_end[];
 static size_t omv_ml_arena_pool_used;
 static int omv_ml_arena_pool_refs;
 
+/* A/B 开关（2026-11-30）：arena 是否以 SRAM1/SRAM2 的 bank 边界为中心放置。
+ *   1 = 居中：arena 前半在 SRAM1、后半在 SRAM2，NPU 读/写流分属不同 bank。
+ *       实测 BlazeFace npu 3.14(QVGA) / 3.15(VGA)。
+ *   0 = 从池首顺序分配：BlazeFace 的 395KB 整个落在 SRAM1 单 bank。
+ *       实测 VGA 单 bank 时 3.44，用来和 1 做同环境对照。
+ * 对比时只改这一行重新编译，其它代码/布局完全一致。 */
+#define OMV_ML_ARENA_CENTER_ON_BANK 1
+
+#if OMV_ML_ARENA_CENTER_ON_BANK
+static void *omv_ml_arena_pool_place(size_t need) {
+    const uintptr_t start = (uintptr_t) _ml_arena_pool_start;
+    const uintptr_t end = (uintptr_t) _ml_arena_pool_end;
+    uintptr_t base = start + ((end - start) / 2u) - (need / 2u);
+    base &= ~(uintptr_t) 31u;
+    if (base < start) {
+        base = start;
+    }
+    if (base + need > end) {
+        base = end - need;
+    }
+    omv_ml_arena_pool_used = (size_t) (base - start) + need;
+    return (void *) base;
+}
+#endif
+
 static void *omv_ml_arena_pool_alloc(size_t size) {
     const size_t pool_size = (size_t) (_ml_arena_pool_end - _ml_arena_pool_start);
     if (size == 0 || size > pool_size) {
         return NULL;
     }
     const size_t need = (size + 31u) & ~(size_t) 31u;
+    if (need > pool_size) {
+        return NULL;
+    }
     if (omv_ml_arena_pool_used + need > pool_size) {
         // 剩余不够：若当前没有任何未释放的 arena，说明之前的模型都已删除，
         // 整池可以从头再来；否则让调用方走 GC 回退路径。
@@ -238,6 +293,13 @@ static void *omv_ml_arena_pool_alloc(size_t size) {
         }
         omv_ml_arena_pool_used = 0;
     }
+#if OMV_ML_ARENA_CENTER_ON_BANK
+    if (omv_ml_arena_pool_used == 0) {
+        void *p = omv_ml_arena_pool_place(need);
+        omv_ml_arena_pool_refs++;
+        return p;
+    }
+#endif
     uint8_t *p = _ml_arena_pool_start + omv_ml_arena_pool_used;
     omv_ml_arena_pool_used += need;
     omv_ml_arena_pool_refs++;
@@ -257,6 +319,11 @@ void omv_ml_arena_free(void *ptr) {
     }
     if (omv_ml_arena_pool_refs > 0) {
         omv_ml_arena_pool_refs--;
+        if (omv_ml_arena_pool_refs == 0) {
+            // 全部 arena 已释放：游标归零，下一次分配从头开始。
+            // 这样落点是确定的（居中版回池中点、对照版回池首），A/B 才可比。
+            omv_ml_arena_pool_used = 0;
+        }
     }
 }
 

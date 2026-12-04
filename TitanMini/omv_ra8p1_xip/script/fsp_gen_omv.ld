@@ -426,6 +426,48 @@ SECTIONS
         *(.flash_noinit)
         __flash_noinit$$Limit = .;
     }> FLASH
+
+    /***** ITCM memory section allocations ******/
+    __itcm_from_flash$$ : ALIGN(8)
+    {
+        __itcm_from_flash$$Base = .;__itcm_from_flash$$Load = LOADADDR(__itcm_from_flash$$);
+        /* section.itcm.from_flash */
+        *(.itcm_from_flash)
+        /* section.itcm.code_from_flash */
+        *(.itcm_code_from_flash)
+        *(.text.mp_execute_bytecode)     
+        *(.text.imlib_draw_row*)          
+        *(.text.imlib_draw_image*)        
+        *(.text.arm_nn_mat_mult_nt_t_s8)    
+        *(.text.arm_convolve_1x1_s8_fast)  
+        *(.text.arm_convolve_s8)
+        *(.text.arm_nn_depthwise_conv_nt_t_s8)
+        *(.text.arm_depthwise_conv_s8_opt)
+        . = ALIGN(8);
+        __itcm_from_flash$$Limit = .;
+    }> ITCM AT > FLASH
+    /* Non-initialized itcm */
+    __itcm_noinit$$ (NOLOAD) :
+    {
+        __itcm_noinit$$Base = .;
+        /* section.itcm.noinit */
+        *(.itcm_noinit)
+        __itcm_noinit$$Limit = .;
+    }> ITCM
+    /* Zeroed itcm */
+    __itcm_zero$$ (NOLOAD) :
+    {
+        __itcm_zero$$Base = .;
+        /* section.itcm.zero */
+        *(.itcm)
+        __itcm_zero$$Limit = .;
+    }> ITCM
+    .itcm.endof ALIGN(.,512) :
+    {
+        __ddsc_ITCM_END = .;
+
+    }> ITCM
+
     /***** SDRAM memory section allocations ******/
     /* sdram initialized from flash */
     __sdram_from_flash$$ :
@@ -579,54 +621,6 @@ SECTIONS
 
     }> OSPI1_CS0
 
-    /***** ITCM memory section allocations ******/
-    /* itcm initialized from flash */
-    __itcm_from_flash$$ : ALIGN(8)
-    {
-        __itcm_from_flash$$Base = .;__itcm_from_flash$$Load = LOADADDR(__itcm_from_flash$$);
-        /* section.itcm.from_flash */
-        *(.itcm_from_flash)
-        /* section.itcm.code_from_flash */
-        *(.itcm_code_from_flash)
-        /* ---- OMV-ITCM: 热函数白名单，按函数名抓取，上游源码零改动 ----
-         * 必须放在本段（AT > FLASH，LMA 紧跟向量表），不能另开一段追加：
-         * 后面 __flash_readonly$$ 含 *(.text*) catch-all，会先吃光这些输入段。
-         * 也不能用 __itcm_from_ospi0_cs1$$（AT > OSPI0_CS1）——omv 的 XIP 改造
-         * 让 FLASH_START 与 OSPI0_CS1 同址 0x90000000，LMA 会压住 __flash_vectors$$。
-         */
-        *(.text.mp_execute_bytecode)        /* Python 字节码解释主循环 */
-        *(.text.imlib_draw_row*)            /* 图像行绘制（含 setup/teardown） */
-        *(.text.imlib_draw_image*)          /* 图像缩放/绘制 */
-        *(.text.arm_nn_mat_mult_nt_t_s8)    /* ↓ NN 卷积核：当前未被链接， */
-        *(.text.arm_convolve_1x1_s8_fast)   /*   留着以便启用 TFLM 后自动生效 */
-        *(.text.arm_convolve_s8)
-        *(.text.arm_nn_depthwise_conv_nt_t_s8)
-        *(.text.arm_depthwise_conv_s8_opt)
-        . = ALIGN(8);
-        __itcm_from_flash$$Limit = .;
-    }> ITCM AT > FLASH
-    /* Non-initialized itcm */
-    __itcm_noinit$$ (NOLOAD) :
-    {
-        __itcm_noinit$$Base = .;
-        /* section.itcm.noinit */
-        *(.itcm_noinit)
-        __itcm_noinit$$Limit = .;
-    }> ITCM
-    /* Zeroed itcm */
-    __itcm_zero$$ (NOLOAD) :
-    {
-        __itcm_zero$$Base = .;
-        /* section.itcm.zero */
-        *(.itcm)
-        __itcm_zero$$Limit = .;
-    }> ITCM
-    .itcm.endof ALIGN(.,512) :
-    {
-        __ddsc_ITCM_END = .;
-
-    }> ITCM
-
     /***** DTCM memory section allocations ******/
     /* dtcm initialized from flash */
     __dtcm_from_flash$$ :
@@ -734,15 +728,23 @@ SECTIONS
      * 位置必须在本段之后、__ram_thread_stack$$ 之前 —— _heap_start 等于
      * __ram_thread_stack$$Limit，所以 GC 的 SRAM 堆会自动缩小 1MB。
      *
+     * 【SRAM 分 bank，2026-11-30】池起始地址固定为 0x22080000，而不是紧跟
+     * __ram_zero$$ 之后（原来是 0x22023860）：
+     *   0x22080000..0x22180000 恰好是 SRAM1(512KB) + SRAM2(512KB)，整 1MB、
+     *   bank 对齐。这样 arena 的 NPU 流量只在 bank1/bank2，SRAM0 完整留给
+     *   静态数据/USB 缓冲/模型权重，避免推理时与 IDE 预览的 USB 传输争 bank0。
+     *   __ram_zero$$Limit(≈0x22023842) 与 0x22080000 之间的空隙交给 GC
+     *   （omvmain.c 里作为第二个 SRAM 区）。
+     *
      * 1MB 的依据（各模型 Vela 汇总表 Total SRAM used）：
      *   hand_landmarks 224 986.6KB | palm 192 865.3KB | yolov8n 192 815.8KB
      *   face_landmarks 192 540.0KB | blazeface 128 384.9KB | yolo_lc 257.8KB
      * 更大的模型会回落到 GC 路径（可能落 SDRAM，功能不受影响）。
      * -------------------------------------------------------------------- */
-    .ml_arena_pool (NOLOAD) : ALIGN(32)
+    .ml_arena_pool 0x22048000 (NOLOAD) :
     {
         _ml_arena_pool_start = .;
-        . = . + 0x00100000;   /* 1 MB，与 ra8_npu.c 的 OMV_ML_ARENA_POOL_SIZE 对应 */
+        . = . + 0x00170000;   /* 1.4375MB: 原1MB两端各扩224KB(吃 SRAM0尾/SRAM3头), 中点仍0x22100000(bank对齐) */
         _ml_arena_pool_end = .;
     }> RAM
     /* Thread Stacks */

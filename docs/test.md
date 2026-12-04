@@ -53,3 +53,16 @@
 
 18. hand_landmarks_dual_sdcard_test.py 手掌检测模型，手部关键点检测模型  
 ![alt](/pic/test18.png)  
+
+19. mnist_cnn_sdcard_test.py           MNIST手写数字识别  
+![alt](/pic/test19.png)  
+
+20. mnv2_05_128_sdcard_test.py         MobileNetV2 0.5  
+![alt](/pic/test20.png)  
+
+21. mnv2_035_96_sdcard_test.py         MobileNetV2 0.35  
+![alt](/pic/test21.png)  
+
+22. face_detection_full_range_sdcard_test.py  Face Detection 全范围人脸检测模型  
+![alt](/pic/test21.png)  
+

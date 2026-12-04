@@ -105,6 +105,10 @@
 
 // Enable find_apriltags() (64 KB)
 #define IMLIB_ENABLE_APRILTAGS
+// Enable TAG36H11 tag family (recommended default; ~6 KB flash).
+// NOTE: only IMLIB_ENABLE_APRILTAGS alone does NOT register any family,
+// so tag36h11 (and friends) must be enabled explicitly here.
+#define IMLIB_ENABLE_APRILTAGS_TAG36H11
 
 // Enable fine find_apriltags() - (8-way connectivity versus 4-way connectivity)
 // #define IMLIB_ENABLE_FINE_APRILTAGS

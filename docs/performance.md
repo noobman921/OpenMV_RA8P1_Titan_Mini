@@ -57,23 +57,23 @@ RA8P1 使用QVGA本地采集图，其他尺寸图像由QVGA图像缩放得到；
 
 | 模型 | 输入 | RA8P1 OMV / ms|
 |---|---|---:|
-| FOMO 人脸中心检测 | 96×96 | 1.937 |
-| BlazeFace（FLOAT32 接口） | 128×128 | 11.521 |
-| BlazeFace（Renesas INT8） | 128×128 | 6.268 |
-| BlazePalm 手掌检测 | 192×192 | 40.767 |
-| Face Landmarks 468 点 | 192×192 | 19.829 |
-| Hand Landmarks 21 点 | 224×224 | 17.961 |
-| MoveNet 单人姿态 | 192×192 | 24.219 |
-| YOLO LC 行人检测 | 192×192 | 5.001 |
-| YOLOv8n person（示例 Vela 4） | 192×192 | 22.840 |
-| YOLOv8n COCO80 | 192×192 | 30.404 |
-| YOLOv8n Pose | 192×192 |31.166 |
-| YOLOv5n6-xiao VOC20 | 192×192 | 14.127 |
-| YOLO-Fastest 灰度人脸 | 192×192 | 6.448 |
-| Swift-YOLO Gesture | 192×192 | 9.964 |
-| Swift-YOLO Pet | 192×192 | 9.571 |
-| Swift-YOLO Nano Person | 192×192 | 13.638 |
-| U-Net MobileNetV2 分割 | 128×128 | 47.345 |
-| VWW 人体存在分类 | 96×96 | 1.681 |
+| FOMO 人脸中心检测 | 96×96 | 1.499 |
+| BlazeFace（FLOAT32 接口） | 128×128 | 11.113 |
+| BlazeFace（Renesas INT8） | 128×128 | 5.792 |
+| BlazePalm 手掌检测 | 192×192 | 41.635 |
+| Face Landmarks 468 点 | 192×192 | 20.025 |
+| Hand Landmarks 21 点 | 224×224 | 18.043 |
+| MoveNet 单人姿态 | 192×192 | 24.557 |
+| YOLO LC 行人检测 | 192×192 | 4.682 |
+| YOLOv8n person（示例 Vela 4） | 192×192 | 22.607 |
+| YOLOv8n COCO80 | 192×192 | 30.333 |
+| YOLOv8n Pose | 192×192 |27.717 |
+| YOLOv5n6-xiao VOC20 | 192×192 | 13.899 |
+| YOLO-Fastest 灰度人脸 | 192×192 | 6.124 |
+| Swift-YOLO Gesture | 192×192 | 9.553 |
+| Swift-YOLO Pet | 192×192 | 9.239 |
+| Swift-YOLO Nano Person | 192×192 | 13.655 |
+| U-Net MobileNetV2 分割 | 128×128 | 47.065 |
+| VWW 人体存在分类 | 96×96 | 1.274 |
 | ResNet8 CIFAR10 | 32×32 | 1.939 |
-| MobileNet V1 0.25 | 224×224 | 6.184 |
+| MobileNet V1 0.25 | 224×224 | 5.681 |

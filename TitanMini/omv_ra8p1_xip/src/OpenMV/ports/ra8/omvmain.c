@@ -609,8 +609,30 @@ soft_reset:
     /* Initialize stack control for this FreeRTOS task */
     mp_cstack_init_with_sp_here(0x8000 - 2048);
 
-    /* GC init */
-    gc_init(MICROPY_HEAP_START, MICROPY_HEAP_END);
+    /* GC init —— SRAM 分 bank（2026-11-30）
+     *
+     * 链接脚本把 arena 静态池钉在 0x22080000..0x22180000（SRAM1+SRAM2，整 1MB、
+     * bank 对齐）。因此 SRAM 的 GC 区变成两段：
+     *   A: _heap_start(_heap_end) = 0x22180000..0x221D4000
+     *      SRAM3 + 0x221A..0x221D 镜像块（约 336KB）—— 第一区。
+     *      模型权重由 omv_ml_alloc_sram_try() 钉在这里，主要落 SRAM3（bank3）。
+     *   B: align32(__ram_zero$$Limit)..0x22080000
+     *      SRAM0 余量（约 370KB）—— 第二区，Python 对象在 A 用完后回落到这里。
+     *
+     * 为什么：改动前 arena 从 0x22023860 起，主体落在 SRAM0 尾部，与静态数据/
+     * USB 缓冲（也在 SRAM0）同 bank；NPU 推理时 IDE 预览的 USB 传输会与 arena
+     * 访问争用 bank0。现在 arena 只占 bank1/bank2，SRAM0 留给 CPU/USB/权重。
+     *
+     * 代价：GC 的 SRAM 区由 1 段变 2 段，总容量基本不变（约 706KB）；第一区
+     * 只有 336KB，若碎片导致权重放不下，会按 m_malloc_maybe() 回落到 B 区
+     * （仍是 SRAM）或 SDRAM —— 功能不受影响，只是权重带宽回到旧水平。
+     */
+    {
+        extern char __ram_zero$$Limit[];
+        uintptr_t sram_b_start = ((uintptr_t) __ram_zero$$Limit + 31u) & ~(uintptr_t) 31u;
+        gc_init(MICROPY_HEAP_START, MICROPY_HEAP_END);        /* A: SRAM3+镜像 */
+        gc_add((void *) sram_b_start, (void *) 0x22048000u);  /* B: SRAM0 余量 (arena 扩容后的新边界) */
+    }
     omv_gc_add_sdram();
 
     /* OpenMV low-level subsystems */

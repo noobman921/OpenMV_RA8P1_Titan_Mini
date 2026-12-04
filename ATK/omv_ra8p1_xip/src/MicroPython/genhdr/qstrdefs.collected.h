@@ -770,6 +770,8 @@ Q(SystemExit)
 
 Q(T)
 
+Q(TAG36H11)
+
 Q(TRANSPOSE)
 
 Q(TextIOWrapper)

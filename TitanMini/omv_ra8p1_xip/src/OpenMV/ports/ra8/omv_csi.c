@@ -5,39 +5,10 @@
 #include "py/mphal.h"
 //#include "irq.h"
 #include "omv_boardconfig.h"
-#include "unaligned_memcpy.h"
 #include "omv_gpio.h"
 #include "omv_i2c.h"
 #include "omv_csi.h"
 #include "ra8_capture.h"
-
-// VIN callback - 完全模仿 Titan cam_vin_callback:
-// frame_complete 时校验并记录完成 buffer 指针 + 递增帧序列。
-// VIN 以 use_runtime_buffer=0 自动连续采集, 无需在此重启捕获。
-// VIN callback diagnostics (ISR-safe: volatile globals, printed in main loop)
-static volatile uint32_t g_vin_frame_complete = 0;
-static volatile uint32_t g_vin_buf_valid = 0;
-static volatile uint32_t g_vin_callback_count = 0;
-static volatile uint32_t g_vin_last_tick = 0;
-static volatile uint32_t g_vin_interval_ms = 0;
-
-
-// dmac
-transfer_info_t omv_csi_transfer_info_normal =
- {
-     .transfer_settings_word_b.dest_addr_mode = TRANSFER_ADDR_MODE_INCREMENTED,  //每次传输后，目标地址指针都会增加
-     .transfer_settings_word_b.repeat_area    = TRANSFER_REPEAT_AREA_SOURCE,     //源区域重复 (正常模式下无效)
-     .transfer_settings_word_b.irq            = TRANSFER_IRQ_END,                //传输完成后中断
-     .transfer_settings_word_b.chain_mode     = TRANSFER_CHAIN_MODE_DISABLED,    //不使能（DMAC没有该功能，仅DTC有）
-     .transfer_settings_word_b.src_addr_mode  = TRANSFER_ADDR_MODE_INCREMENTED,  //每次传输后，源地址指针都会增加
-     .transfer_settings_word_b.size           = TRANSFER_SIZE_8_BYTE,            //每次传输4字节
-     .transfer_settings_word_b.mode           = TRANSFER_MODE_NORMAL,            //正常传输模式
-     .p_dest                                  = (void *) NULL,             //目标地址
-     .p_src                                   = (void const *) NULL,       //源地址
-     .num_blocks = 0,            //指定传输的块数（正常模式下无效，仅在重复、块或重复-块模式下有效）
-     .length     = 0,  //指定传输的长度（即正常和重复模式下的传输次数 或 块和重复-块模式下传输的块大小）
- };
-volatile bool omv_csi_dmac_complete = false;
 
 // VIN runtime mutable config (copied from FSP-generated const config at init)
 capture_cfg_t OMV_VIN_CFG;
@@ -85,19 +56,189 @@ static void omv_vin_apply_geometry(omv_csi_t *csi)
     OMV_VIN_CFG_EXTEND.conversion_data.uds_clipping_bits.cl_vsize = h;
 }
 
-// 数组接收: VIN 以 use_runtime_buffer=0 连续采集到 FSP 静态
-// vin_image_buffer_1/2/3 (SDRAM no-cache)。callback 只记录最新完成的 buffer
-// 指针和帧序列, snapshot 轮询帧序列变化后拷贝最新帧到 framebuffer。
-static volatile uint8_t *p_camera_capture_buffer_stored = NULL;
-static volatile uint32_t g_camera_frame_sequence = 0;
-static volatile uint32_t g_camera_frame_sequence_processed = 0;
-
-// 静态模式 VIN 需一次 CaptureStart 启动连续采集; 每次 R_VIN_Open 后需重新启动。
+// 池环模式 VIN 需一次 CaptureStart 启动连续采集; 每次 R_VIN_Open 后需重新启动。
 static bool s_vin_capture_started = false;
 
 // 采集流水线开关 (对应 Titan ra8_capture_pipeline)。
 // 关闭时 snapshot 返回前 abort, VIN 不在后台连续采集 —— 用于隔离图像算子基准测试。
 static bool pipeline_enabled = true;
+
+/* ============================================================================
+ * VIN 池环零拷贝（Titan 式）
+ * ============================================================================
+ * VIN 的 MB1..MB3 指向 OpenMV framebuffer 主池里的 3 个缓冲（普通 cached
+ * UMA/SDRAM），完成中断里把刚写完的那格换成 free 队列的新缓冲。这样：
+ *   · 零拷贝：VIN 直接写最终图像，没有 DMAC 搬运；
+ *   · CPU 读的是 cached 内存，预处理/JPEG 预览与“拷贝到 cached framebuffer”
+ *     的旧实现同速；
+ *   · Python 手里的帧永远不会被 VIN 覆盖（VIN 只拿 free 队列的缓冲）；
+ *   · 一致性：claim 后 invalidate 一次；release 回 free 前由
+ *     FB_FLAG_INVALIDATE 丢弃脚本绘制的脏行 —— 不需要 WT/clean/改 MPU。
+ *
+ * 池 5 帧：3 格挂在 VIN + 1 格 ready + 1 格 Python 手里。
+ * 池缓冲的 data 只保证 32B 对齐（framebuffer_resize），VIN 要求 64B，
+ * 所以每格实际交给 VIN 的地址是 align64(buffer->data)。
+ *
+ * 重写 omv_csi_snapshot()（上游是 __weak）：上游实现依赖 framebuffer 队列
+ * 取上一帧做预览、把新帧推入 used、置 VB_FLAG_USED；这里接管同样的语义，
+ * 并在下次调用前 release 上一帧缓冲。
+ * -------------------------------------------------------------------------- */
+/* ---- 池环零拷贝（Titan 式） --------------------------------------------- */
+#define VIN_RING_BUFFERS   5u
+#define VIN_RING_BANKS     3u
+#define VIN_BUF_ALIGN      64u
+
+static vbuffer_t * volatile s_ring_ready;     // 已完成、待任务领取（单槽）
+static vbuffer_t * volatile s_ring_prev;      // 已交给 Python、待 release
+static vbuffer_t *s_ring_banks[VIN_RING_BANKS];
+static uint8_t   *s_ring_bank_data[VIN_RING_BANKS];
+static framebuffer_t *s_ring_fb;
+static size_t     s_ring_frame_bytes;
+static volatile bool s_ring_fault;
+static bool       s_ring_configured;
+static bool       s_ring_vin_open;
+static image_t    s_prev_image;
+static bool       s_prev_image_valid;
+
+static inline uint8_t *vin_ring_align(uint8_t *p) {
+    return (uint8_t *) (((uintptr_t) p + (VIN_BUF_ALIGN - 1u)) &
+                        ~(uintptr_t) (VIN_BUF_ALIGN - 1u));
+}
+
+/* VIN 关闭后调用：把挂载的 3 个缓冲还给 free 队列并清空环状态。 */
+static void vin_ring_reset(bool return_banks) {
+    if (return_banks && s_ring_fb && s_ring_fb->free_queue) {
+        for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
+            if (s_ring_banks[i]) {
+                framebuffer_reset(s_ring_banks[i]);
+                queue_push(s_ring_fb->free_queue, s_ring_banks[i]);
+            }
+        }
+    }
+    for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
+        s_ring_banks[i] = NULL;
+        s_ring_bank_data[i] = NULL;
+    }
+    s_ring_ready = NULL;
+    s_ring_configured = false;
+    s_ring_fault = false;
+    s_prev_image_valid = false;
+}
+
+/* 任务线程：把 ready 帧取走并放进 used 队列（与 VIN 中断互斥）。 */
+static vbuffer_t *vin_ring_claim(framebuffer_t *fb) {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    vbuffer_t *buffer = (vbuffer_t *) s_ring_ready;
+    if (buffer) {
+        s_ring_ready = NULL;
+        buffer->flags |= VB_FLAG_USED;
+        queue_push(fb->used_queue, buffer);
+    }
+    __set_PRIMASK(primask);
+    return buffer;
+}
+
+/* VIN 中断：把刚写完的格换成新缓冲，并发布完成帧。 */
+static void vin_ring_isr_frame(uint32_t event_status, const uint8_t *p_buffer) {
+    uint32_t status = R_VIN->MS;
+    const uint32_t bank_mask = R_VIN_MS_FMS_Msk | R_VIN_MS_FBS_Msk;
+    if (((status ^ event_status) & bank_mask) != 0) {
+        return;     // 硬件状态已前进，这一帧的格位不可信
+    }
+    unsigned finished = (status & R_VIN_MS_FMS_Msk) >> R_VIN_MS_FMS_Pos;
+    if (finished >= VIN_RING_BANKS) {
+        return;
+    }
+    vbuffer_t *completed = s_ring_banks[finished];
+    if (completed == NULL || p_buffer != s_ring_bank_data[finished]) {
+        return;
+    }
+
+    // 优先复用尚未领取的 ready（旧帧直接丢弃），否则从 free 队列取。
+    vbuffer_t *replacement = (vbuffer_t *) s_ring_ready;
+    if (replacement) {
+        s_ring_ready = NULL;
+    } else if (s_ring_fb) {
+        replacement = framebuffer_acquire(s_ring_fb, FB_FLAG_FREE);
+    }
+    if (replacement == NULL) {
+        s_ring_fault = true;    // 无缓冲可换：保留旧格，这帧丢失
+        return;
+    }
+    framebuffer_reset(replacement);
+    uint8_t *data = vin_ring_align(replacement->data);
+    if ((size_t) (data - replacement->data) + s_ring_frame_bytes > s_ring_fb->buf_size) {
+        s_ring_fault = true;
+        return;
+    }
+    for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
+        if (i != finished && s_ring_bank_data[i] == data) {
+            s_ring_fault = true;
+            return;
+        }
+    }
+
+    volatile uint32_t *mailbox = (finished == 0) ? &R_VIN->MB1 :
+                                 (finished == 1) ? &R_VIN->MB2 : &R_VIN->MB3;
+    *mailbox = (uint32_t) (uintptr_t) data;
+    s_ring_banks[finished] = replacement;
+    s_ring_bank_data[finished] = data;
+    __DSB();
+
+    s_ring_ready = completed;
+}
+
+int omv_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags) {
+    if (!csi->snapshot) {
+        return OMV_CSI_ERROR_CTL_UNSUPPORTED;
+    }
+    if (csi->pixformat == PIXFORMAT_INVALID) {
+        return OMV_CSI_ERROR_INVALID_PIXFORMAT;
+    }
+    if (csi->framesize == OMV_CSI_FRAMESIZE_INVALID) {
+        return OMV_CSI_ERROR_INVALID_FRAMESIZE;
+    }
+    // 尺寸检查放到 ra_csi_snapshot() 里：那里会在需要时把池扩到 ≥5 帧
+    // （池还没分配时这里检查会误报 OVERFLOW）。
+
+    // 预览上一帧：它还在 used 队列里，VIN 不会碰它
+    if (s_prev_image_valid) {
+        framebuffer_update_preview(&s_prev_image);
+        s_prev_image_valid = false;
+    }
+    // 上一帧用完：还回 free 队列。INVALIDATE 丢弃脚本绘制的脏行，
+    // 之后 VIN 才可能把它当作 DMA 目标。
+    if (s_ring_prev) {
+        framebuffer_release(csi->fb, FB_FLAG_USED | FB_FLAG_INVALIDATE);
+        s_ring_prev = NULL;
+    }
+
+    #if defined(OMV_CSI_FSYNC_PIN)
+    if (csi->frame_sync) {
+        omv_gpio_write(OMV_CSI_FSYNC_PIN, 1);
+    }
+    #endif
+
+    int ret = csi->snapshot(csi, image, flags);
+
+    #if defined(OMV_CSI_FSYNC_PIN)
+    if (csi->frame_sync) {
+        omv_gpio_write(OMV_CSI_FSYNC_PIN, 0);
+    }
+    #endif
+
+    if (ret >= 0 && csi->post_process && !(flags & OMV_CSI_FLAG_NO_POST)) {
+        ret = csi->post_process(csi, image, flags);
+    }
+
+    if (ret >= 0) {
+        s_prev_image = *image;
+        s_prev_image_valid = true;
+    }
+
+    return ret;
+}
 
 bool ra8_capture_pipeline(int enable) {
     bool old = pipeline_enabled;
@@ -107,17 +248,6 @@ bool ra8_capture_pipeline(int enable) {
     return old;
 }
 
-// 校验 p_buffer 是否落在 FSP 静态 buffer 数组范围内
-static bool camera_capture_buffer_is_valid(uint8_t const * p_buffer)
-{
-    if (NULL == p_buffer) return false;
-    if (p_buffer == (uint8_t const *) &vin_image_buffer_1[0]) return true;
-    if (p_buffer == (uint8_t const *) &vin_image_buffer_2[0]) return true;
-    if (p_buffer == (uint8_t const *) &vin_image_buffer_3[0]) return true;
-    return false;
-}
-
-
 //中断一次采集
 static int ra_csi_abort(omv_csi_t *csi, bool fifo_flush, bool in_irq){
     fsp_err_t err;
@@ -126,56 +256,41 @@ static int ra_csi_abort(omv_csi_t *csi, bool fifo_flush, bool in_irq){
     if (csi != NULL) {
         omv_i2c_write_reg(csi->i2c, csi->slv_addr, 0x4202, 2, 0x0F, 1);
     }
-    err = R_VIN_Close(&g_cam_vin_ctrl);
-    if (err != FSP_SUCCESS) {
-        return -1;
+    // 只关闭 VIN，把挂载的 3 个缓冲还回池；下次 snapshot 惰性重开
+    if (s_ring_vin_open) {
+        err = R_VIN_Close(&g_cam_vin_ctrl);
+        s_ring_vin_open = false;
+        s_vin_capture_started = false;
+        if (err == FSP_SUCCESS) {
+            vin_ring_reset(true);
+        } else {
+            return -1;
+        }
+    } else {
+        s_vin_capture_started = false;
+        vin_ring_reset(false);
     }
-    omv_vin_apply_geometry(csi);
-    err = R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG);
-    if (err != FSP_SUCCESS) {
-        return -1;
-    }
-    // 静态模式需重新启动采集
-    s_vin_capture_started = false;
+    s_prev_image_valid = false;
     return 0;
 }
 
 //csi配置
 static int ra_csi_config(omv_csi_t *csi, omv_csi_config_t config){
-    fsp_err_t err;
-    if(config == OMV_CSI_CONFIG_INIT){
-        omv_vin_apply_geometry(csi);
-        err = R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG);
-        if (err != FSP_SUCCESS) {
-            return -1;
-        }
+    // 配置被延迟到第一次 snapshot（那时 framebuffer 池才按实际 framesize
+    // 分配好）。这里只负责关掉 VIN、把挂载缓冲还回去。
+    (void) config;
+    if (s_ring_vin_open) {
+        fsp_err_t err = R_VIN_Close(&g_cam_vin_ctrl);
+        s_ring_vin_open = false;
         s_vin_capture_started = false;
-    }
-    else if(config == OMV_CSI_CONFIG_DEINIT){
-        err = R_VIN_Close(&g_cam_vin_ctrl);
         if (err != FSP_SUCCESS) {
             return -1;
         }
+        vin_ring_reset(true);
+    } else {
         s_vin_capture_started = false;
+        vin_ring_reset(false);
     }
-    else if(config == OMV_CSI_CONFIG_FRAMESIZE || config == OMV_CSI_CONFIG_PIXFORMAT){
-        // 直接使用 FSP 生成的 g_cam_vin_cfg 的运行时拷贝
-        // VIN 按 FSP 配置工作: 传感器输出 (VGA 或 QVGA) -> 无缩放, CSC YCbCr->RGB565
-        // -> 静态 vin_image_buffer_1/2/3 (各 614400 B, 足够容纳任一档)。
-        // 几何跟随当前 framesize 的传感器输出尺寸, 见 omv_vin_apply_geometry。
-        err = R_VIN_Close(&g_cam_vin_ctrl);
-        if (err != FSP_SUCCESS) {
-            return -1;
-        }
-
-        omv_vin_apply_geometry(csi);
-        err = R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG);
-        if (err != FSP_SUCCESS) {
-            return -1;
-        }
-        s_vin_capture_started = false;
-    }
-
     return 0;
 }
 
@@ -197,7 +312,57 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
     // 两档都是 32 的倍数, 与下面按 cache line 做的失效范围一致。
     size_t frame_size = fb->u * fb->v * 2;
 
-    // 静态模式: 首次 (或每次 Open 后) 需启动一次连续采集, VIN 自动轮转 buffer
+    // ---- 先保证池 ≥5 帧，再按池地址（惰性）配置 VIN ------------------------
+    if (fb->buf_count < VIN_RING_BUFFERS || fb->buf_size < frame_size + VIN_BUF_ALIGN) {
+        if (s_ring_vin_open) {
+            R_VIN_Close(&g_cam_vin_ctrl);
+            s_ring_vin_open = false;
+            s_vin_capture_started = false;
+            vin_ring_reset(true);
+        }
+        if (framebuffer_resize(fb, VIN_RING_BUFFERS, frame_size + VIN_BUF_ALIGN) != 0) {
+            return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
+        }
+        s_ring_configured = false;
+        // 池被重建：旧指针全部作废
+        s_prev_image_valid = false;
+        s_ring_prev = NULL;
+    }
+
+    if (!s_ring_configured) {
+        omv_vin_apply_geometry(csi);
+        for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
+            vbuffer_t *b = framebuffer_acquire(fb, FB_FLAG_FREE);
+            if (b == NULL) {
+                vin_ring_reset(true);
+                return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
+            }
+            framebuffer_reset(b);
+            uint8_t *data = vin_ring_align(b->data);
+            if ((size_t) (data - b->data) + frame_size > fb->buf_size) {
+                queue_push(fb->free_queue, b);
+                vin_ring_reset(true);
+                return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
+            }
+            s_ring_banks[i] = b;
+            s_ring_bank_data[i] = data;
+            OMV_VIN_CFG_EXTEND.output_ctrl.image_buffer[i] = data;
+        }
+        OMV_VIN_CFG_EXTEND.output_ctrl.use_runtime_buffer = 0;
+        s_ring_fb = fb;
+        s_ring_frame_bytes = frame_size;
+        s_ring_ready = NULL;
+        s_ring_fault = false;
+        if (R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG) != FSP_SUCCESS) {
+            vin_ring_reset(true);
+            return OMV_CSI_ERROR_CAPTURE_FAILED;
+        }
+        s_ring_vin_open = true;
+        s_ring_configured = true;
+        s_vin_capture_started = false;
+    }
+
+    // 首次 (或每次 Open 后) 需启动一次连续采集，VIN 自动轮转 buffer
     // 顺序对齐 Titan titan_camera_start(): CaptureStart → 5ms → 放行出流。
     // 不再重写 0x3008（唤醒位）—— 复位阶段已完成，重复写会让传感器重新上电，
     // 把 AEC/AWB 的收敛状态清掉。
@@ -210,96 +375,40 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
         s_vin_capture_started = true;
     }
 
-    // 等待新帧
-     uint32_t wait_loops = 0;
-     for (mp_uint_t start = mp_hal_ticks_ms(); ; mp_event_handle_nowait(), wait_loops++) {
-         if (g_camera_frame_sequence != g_camera_frame_sequence_processed) {
-             break;
-         }
-         if (flags & OMV_CSI_FLAG_NON_BLOCK) {
-             return OMV_CSI_ERROR_WOULD_BLOCK;
-         }
-         if ((mp_hal_ticks_ms() - start) > OMV_CSI_TIMEOUT_MS) {
-             return OMV_CSI_ERROR_CAPTURE_TIMEOUT;
-         }
-     }
-
-    g_camera_frame_sequence_processed = g_camera_frame_sequence;
-
-    // 从最新静态数组拷贝到 framebuffer 空闲 buffer
-    vbuffer_t *buffer = framebuffer_acquire(fb, FB_FLAG_FREE | FB_FLAG_PEEK);
-    if (buffer == NULL) {
-        return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
-    }
-
-     // dmac: NORMAL 模式分段搬运, 自适应 frame_size。
-    // 每段次数 = min(剩余, 65535), 循环直到搬完 frame_size 字节。
-    {
-        const uint32_t bytes_per_xfer = 8;   // TRANSFER_SIZE_8_BYTE
-        const uint32_t max_len        = 0xFFFF;  // uint16_t length 上限
-        const uint32_t total_transfers = frame_size / bytes_per_xfer;
-        uint8_t *p_dst = (uint8_t *) buffer->data;
-        const uint8_t *p_src = (const uint8_t *) p_camera_capture_buffer_stored;
-
-        for (uint32_t remaining = total_transfers; remaining > 0; ) {
-            uint32_t chunk = (remaining > max_len) ? max_len : remaining;
-            omv_csi_transfer_info_normal.p_dest = p_dst;
-            omv_csi_transfer_info_normal.p_src  = p_src;
-            omv_csi_transfer_info_normal.length = chunk;
-            omv_csi_dmac_complete = false;
-
-            if (R_DMAC_Disable(&omv_csi_dmac_transfer_ctrl) != FSP_SUCCESS) {
-                return OMV_CSI_ERROR_CAPTURE_FAILED;
-            }
-            if (R_DMAC_Reconfigure(&omv_csi_dmac_transfer_ctrl, &omv_csi_transfer_info_normal) != FSP_SUCCESS) {
-                return OMV_CSI_ERROR_CAPTURE_FAILED;
-            }
-            if (R_DMAC_Enable(&omv_csi_dmac_transfer_ctrl) != FSP_SUCCESS) {
-                return OMV_CSI_ERROR_CAPTURE_FAILED;
-            }
-            if (R_DMAC_SoftwareStart(&omv_csi_dmac_transfer_ctrl, TRANSFER_START_MODE_REPEAT) != FSP_SUCCESS) {
-                return OMV_CSI_ERROR_CAPTURE_FAILED;
-            }
-
-            const uint32_t dmac_start = mp_hal_ticks_ms();
-            while (false == omv_csi_dmac_complete) {
-                if ((mp_hal_ticks_ms() - dmac_start) > OMV_CSI_TIMEOUT_MS) {
-                    R_DMAC_Disable(&omv_csi_dmac_transfer_ctrl);
-                    /* 超时路径也必须把 buffer 还给 free 队列，否则每次超时泄漏
-                     * 一块 framebuffer，很快就没有可写缓冲了。 */
-                    framebuffer_release(fb, FB_FLAG_FREE);
-                    return OMV_CSI_ERROR_CAPTURE_TIMEOUT;
-                }
-                mp_event_handle_nowait();
-            }
-
-            p_dst += chunk * bytes_per_xfer;
-            p_src += chunk * bytes_per_xfer;
-            remaining -= chunk;
+    vbuffer_t *claimed = NULL;
+    for (mp_uint_t start = mp_hal_ticks_ms(); ; mp_event_handle_nowait()) {
+        claimed = vin_ring_claim(fb);
+        if (claimed) {
+            break;
+        }
+        if (s_ring_fault) {
+            // 关掉 VIN、把挂载缓冲还回池；下次 snapshot 会重新配置
+            csi->abort(csi, false, false);
+            return OMV_CSI_ERROR_CAPTURE_FAILED;
+        }
+        if (flags & OMV_CSI_FLAG_NON_BLOCK) {
+            return OMV_CSI_ERROR_WOULD_BLOCK;
+        }
+        if ((mp_hal_ticks_ms() - start) > OMV_CSI_TIMEOUT_MS) {
+            return OMV_CSI_ERROR_CAPTURE_TIMEOUT;
         }
     }
 
-    SCB_InvalidateDCache_by_Addr((uint32_t *)buffer->data, frame_size);
+    // DMA 已写进 cached 缓冲：CPU 读取前让缓存里的旧行失效
+    uint8_t *data = vin_ring_align(claimed->data);
+    SCB_InvalidateDCache_by_Addr((uint32_t *) data, (int32_t) frame_size);
 
-//    memcpy(buffer->data, (const void *) p_camera_capture_buffer_stored, frame_size);
-    framebuffer_release(fb, FB_FLAG_FREE);
+    s_ring_prev = claimed;    // 由 omv_csi_snapshot() 在下次调用前 release
 
-    // 更新 fb 元数据并构建 image
     csi->fb->w = csi->transpose ? csi->fb->v : csi->fb->u;
     csi->fb->h = csi->transpose ? csi->fb->u : csi->fb->v;
     csi->fb->pixfmt = csi->pixformat;
 
-    framebuffer_to_image(csi->fb, image);
-
-    // 预览推送。
-    // 1.7.3 的核心只在 flags 带 OMV_CSI_FLAG_UPDATE_FB 时才推预览，而这个位
-    // 只有旧 sensor 模块（py_csi.c）会设；csi 新 API（py_csi_ng.c）传 flags=0，
-    // 于是走 csi.snapshot() 的脚本永远不更新 IDE 预览 —— 上游后续版本把判定
-    // 反过来（默认推、NO_UPDATE 关）才修掉，但本工程核还是 1.7.3 的。
-    // 在这里补：旧 API 由核心推（此分支跳过），新 API 由端口推，同一帧只编码一次。
-    if (!(flags & OMV_CSI_FLAG_UPDATE_FB)) {
-        framebuffer_update_preview(image);
-    }
+    image->w = csi->fb->w;
+    image->h = csi->fb->h;
+    image->size = (uint32_t) frame_size;
+    image->pixfmt = csi->pixformat;
+    image->data = data;
 
     // 流水线关闭时本帧用完即停: VIN 回到未启动状态, 不占后台 DMA。
     // 下次 snapshot 会因 s_vin_capture_started=false 重新 CaptureStart。
@@ -356,31 +465,12 @@ void cam_vin_callback(capture_callback_args_t *p_args){
     vin_event_t            event            = (vin_event_t) p_args->event;
     vin_interrupt_status_t interrupt_status = (vin_interrupt_status_t) p_args->interrupt_status;
 
-    // Diagnostics: measure VIN interrupt interval
-    g_vin_callback_count++;
-    uint32_t now = xTaskGetTickCountFromISR();
-    if (g_vin_last_tick != 0) {
-        g_vin_interval_ms = (now - g_vin_last_tick) * portTICK_PERIOD_MS;
-    }
-    g_vin_last_tick = now;
-
     if(event == VIN_EVENT_NOTIFY)
     {
         if (interrupt_status.bits.frame_complete)
         {
-            g_vin_frame_complete++;
-
-            /* Capture Complete - Process data buffer pointer and index */
-            if (camera_capture_buffer_is_valid(p_args->p_buffer))
-            {
-                g_vin_buf_valid = 1;
-                p_camera_capture_buffer_stored = p_args->p_buffer;
-                g_camera_frame_sequence++;
-            }
-            else
-            {
-                g_vin_buf_valid = 0;
-            }
+            // 池环：换缓冲 + 发布完成帧
+            vin_ring_isr_frame(p_args->event_status, p_args->p_buffer);
         }
     }
 }
@@ -389,28 +479,37 @@ void cam_vin_callback(capture_callback_args_t *p_args){
 void cam_mipi_csi_callback(mipi_csi_callback_args_t *p_args) {
 }
 
-// dmac callback
+// dmac callback（DMAC 已不再使用；ra_gen/hal_data.c 的配置仍引用此符号）
 void omv_csi_dmac_callback(transfer_callback_args_t *p_args){
-    omv_csi_dmac_complete = true;
+    (void) p_args;
+}
+
+/* 主池强制 ≥5 帧，并为 64B 对齐留余量
+ * （framebuffer_resize 只保证 32B 对齐，VIN 要求图像缓冲 64B 对齐）。 */
+int omv_csi_set_framebuffers(omv_csi_t *csi, size_t count) {
+    (void) count;
+    omv_csi_abort(csi, true, false);
+    if (csi->pixformat == PIXFORMAT_INVALID) {
+        return OMV_CSI_ERROR_INVALID_PIXFORMAT;
+    }
+    if (csi->framesize == OMV_CSI_FRAMESIZE_INVALID) {
+        return OMV_CSI_ERROR_INVALID_FRAMESIZE;
+    }
+    size_t frame_size = (size_t) csi->resolution[csi->framesize][0] *
+                        (size_t) csi->resolution[csi->framesize][1] * 2u;
+    return framebuffer_resize(csi->fb, VIN_RING_BUFFERS, frame_size + VIN_BUF_ALIGN);
 }
 
 int omv_csi_ops_init(omv_csi_t *csi) {
     fsp_err_t err = FSP_SUCCESS;
 
-    // use_runtime_buffer=0: VIN 自动连续采集到静态 vin_image_buffer_1/2/3 (SDRAM),
-    // callback 记录完成 buffer, snapshot 轮询后拷贝到 framebuffer。
+    // VIN 的缓冲地址在第一次 snapshot 时才确定（framebuffer 池按实际 framesize
+    // 分配好之后），这里只拷贝配置、不 Open。
     OMV_VIN_CFG = OMV_VIN_CFG_;
     OMV_VIN_CFG_EXTEND = OMV_VIN_CFG_EXTEND_;
-
-    // FSP 默认 use_runtime_buffer=0 (静态数组接收);
     OMV_VIN_CFG_EXTEND.output_ctrl.use_runtime_buffer = 0;
     OMV_VIN_CFG.p_extend = &OMV_VIN_CFG_EXTEND;
 
-    // Init modules
-    err = R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG);
-    if(err != FSP_SUCCESS){
-        return -1;
-    }
     err = R_GPT_Open(&OMV_GPT_TIM_HANDLE, &OMV_GPT_TIM_CFG);
     if(err != FSP_SUCCESS){
         return -1;
@@ -419,15 +518,6 @@ int omv_csi_ops_init(omv_csi_t *csi) {
     if(err != FSP_SUCCESS){
         return -1;
     }
-    err = R_DMAC_Open(&omv_csi_dmac_transfer_ctrl, &omv_csi_dmac_transfer_cfg);
-    if(err != FSP_SUCCESS){
-        return -1;
-    }
-
-    // Reset frame tracking
-    p_camera_capture_buffer_stored = NULL;
-    g_camera_frame_sequence = 0;
-    g_camera_frame_sequence_processed = 0;
 
     // Set CSI ops.
     csi->abort = ra_csi_abort;
