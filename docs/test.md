@@ -64,5 +64,5 @@
 ![alt](/pic/test21.png)  
 
 22. face_detection_full_range_sdcard_test.py  Face Detection 全范围人脸检测模型  
-![alt](/pic/test21.png)  
+![alt](/pic/test22.png)  
 
