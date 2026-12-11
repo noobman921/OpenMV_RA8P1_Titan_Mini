@@ -291,10 +291,10 @@ FSP Configuration
     PCLKD Div /4
     PCLKE Div /4
     BCLK Div /8
-    BCLKA Disabled
+    BCLKA Src: PLL2Q
     BCLKA Div /6
     SDCLK Enabled
-    EBCLK Src: BCLK (Synchronous)
+    EBCLK Src: BCLKA (Asynchronous)
     EBCLK Disabled
     CLKOUT Disabled
     CLKOUT Div /1

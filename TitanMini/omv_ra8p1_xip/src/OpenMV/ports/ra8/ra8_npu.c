@@ -205,6 +205,7 @@ void *omv_ml_model_alloc(size_t size) {
                 sram = omv_ml_alloc_sram_try(size);
             }
             if (sram) {
+                printf("NPU: model %u B @ %p (SRAM)\n", (unsigned) size, sram);
                 return sram;
             }
         }

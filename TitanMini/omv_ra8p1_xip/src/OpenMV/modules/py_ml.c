@@ -32,6 +32,7 @@
  */
 #include <stdio.h>
 #include "py/runtime.h"
+#include "py/mphal.h"   // OMV-DIAG: mp_hal_ticks_us（推理分段计时）
 #include "py/obj.h"
 #include "py/objlist.h"
 #include "py/objtuple.h"
@@ -250,6 +251,21 @@ static void py_ml_model_print(const mp_print_t *print, mp_obj_t self_in, mp_prin
     mp_printf(print, " }");
 }
 
+// ---- OMV-DIAG: 推理分段计时（诊断） -----------------------------------------
+// 回退：删除本块 + py_ml_model_predict() 里所有 OMV-DIAG 标记行。
+// 单位 us，取【上一次】predict() 的值：
+//   out[0] = 输入（Normalization: draw_image 缩放 + to_ndarray 转 dtype）
+//   out[1] = ml_backend_run_inference（NPU invoke）
+//   out[2] = 输出转换 + 后处理 callback
+// board.ml_us() 把它暴露给 Python。只在一次 predict 里加 4 次 SysTick 读数。
+static volatile uint32_t g_ml_timing[3];
+
+void omv_ml_get_timing(uint32_t *out) {
+    out[0] = g_ml_timing[0];
+    out[1] = g_ml_timing[1];
+    out[2] = g_ml_timing[2];
+}
+
 static mp_obj_t py_ml_model_predict(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     enum { ARG_callback };
     static const mp_arg_t allowed_args[] = {
@@ -269,8 +285,11 @@ static mp_obj_t py_ml_model_predict(size_t n_args, const mp_obj_t *pos_args, mp_
     bool callback = args[ARG_callback].u_obj != mp_const_none;
     bool postprocess = model->postprocess != mp_const_none || callback;
 
+    uint32_t t_in0 = mp_hal_ticks_us();   // OMV-DIAG
     py_ml_process_input(model, pos_args[1]);
+    uint32_t t_in1 = mp_hal_ticks_us();   // OMV-DIAG
     ml_backend_run_inference(model);
+    uint32_t t_in2 = mp_hal_ticks_us();   // OMV-DIAG
 
     mp_obj_t output = py_ml_process_output(model, !postprocess);
 
@@ -279,6 +298,12 @@ static mp_obj_t py_ml_model_predict(size_t n_args, const mp_obj_t *pos_args, mp_
         mp_obj_t fargs[3] = { MP_OBJ_FROM_PTR(model), pos_args[1], output };
         output = mp_call_function_n_kw(callback ? args[ARG_callback].u_obj : model->postprocess, 3, 0, fargs);
     }
+    uint32_t t_in3 = mp_hal_ticks_us();   // OMV-DIAG
+
+    // OMV-DIAG: 分段结果
+    g_ml_timing[0] = t_in1 - t_in0;
+    g_ml_timing[1] = t_in2 - t_in1;
+    g_ml_timing[2] = t_in3 - t_in2;
 
     return output;
 }

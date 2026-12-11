@@ -36,6 +36,14 @@
 extern char _sb_memory_start;
 extern char _sb_memory_end;
 
+/* OMV-DIAG: IDE 预览分段计时（诊断，不改变通路）
+ * encode = 缩放/拷贝 或 JPEG 编码；send = 包头/解锁 + 通知协议层（不含 IDE 之后的取帧传输）。
+ * 单位 us，board.preview_us() 读取。回退时删除本块 + framebuffer_update_preview()
+ * 里的 OMV-DIAG 标记行即可（见 DEBUG_INSTRUMENTATION.md）。 */
+volatile uint32_t omv_diag_preview_encode_us;
+volatile uint32_t omv_diag_preview_send_us;
+volatile uint32_t omv_diag_preview_total_us;
+
 // Framebuffers array.
 static framebuffer_t framebuffers[2];
 
@@ -262,6 +270,9 @@ vbuffer_t *framebuffer_release(framebuffer_t *fb, uint32_t flags) {
 void framebuffer_update_preview(image_t *src) {
     static int overflow_count = 0;
     framebuffer_t *fb = framebuffer_get(FB_STREAM_ID);
+    /* OMV-DIAG: 预览计时起点 */
+    const uint32_t diag_t0 = mp_hal_ticks_us();
+    uint32_t diag_t_enc = diag_t0;
 
     // Update FPS tracking (EMA of frame time in ms).
     uint32_t now = mp_hal_ticks_ms();
@@ -279,11 +290,19 @@ void framebuffer_update_preview(image_t *src) {
 
     // Check if the streaming buffer is disabled, image is NULL or format is not set.
     if (!fb->enabled || !src->data || src->pixfmt == PIXFORMAT_INVALID) {
+        /* OMV-DIAG: 未启用时清零，避免脚本读到上一帧的旧值 */
+        omv_diag_preview_encode_us = 0;
+        omv_diag_preview_send_us = 0;
+        omv_diag_preview_total_us = 0;
         return;
     }
 
     // Lock the streaming buffer.
     if (!mutex_try_lock_fair(&fb->lock, MUTEX_TID_OMV)) {
+        /* OMV-DIAG */
+        omv_diag_preview_encode_us = 0;
+        omv_diag_preview_send_us = 0;
+        omv_diag_preview_total_us = 0;
         return;
     }
 
@@ -302,6 +321,8 @@ void framebuffer_update_preview(image_t *src) {
             framebuffer_from_image(fb, src);
             memcpy(frame_data, src->data, src->size);
         }
+        /* OMV-DIAG: 已压缩帧没有编码开销，直接记点 */
+        diag_t_enc = mp_hal_ticks_us();
         goto exit_cleanup;
     }
 
@@ -373,6 +394,9 @@ void framebuffer_update_preview(image_t *src) {
         framebuffer_from_image(fb, &dst);
     }
 
+    /* OMV-DIAG: 编码（缩放拷贝 / JPEG）结束 */
+    diag_t_enc = mp_hal_ticks_us();
+
 exit_cleanup:
     header->width = fb->w;
     header->height = fb->h;
@@ -391,4 +415,12 @@ exit_cleanup:
     #if MICROPY_PY_PROTOCOL
     omv_protocol_send_event(OMV_PROTOCOL_CHANNEL_ID_STREAM, OMV_PROTOCOL_EVENT_NOTIFY, false);
     #endif
+
+    /* OMV-DIAG: 预览耗时汇总 */
+    {
+        uint32_t diag_t_end = mp_hal_ticks_us();
+        omv_diag_preview_encode_us = diag_t_enc - diag_t0;
+        omv_diag_preview_send_us = diag_t_end - diag_t_enc;
+        omv_diag_preview_total_us = diag_t_end - diag_t0;
+    }
 }

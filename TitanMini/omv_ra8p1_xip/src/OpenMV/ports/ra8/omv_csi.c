@@ -10,6 +10,12 @@
 #include "omv_csi.h"
 #include "ra8_capture.h"
 
+// VIN callback diagnostics (ISR-safe: volatile globals, printed in main loop)
+static volatile uint32_t g_vin_frame_complete = 0;
+static volatile uint32_t g_vin_callback_count = 0;
+static volatile uint32_t g_vin_last_tick = 0;
+static volatile uint32_t g_vin_interval_ms = 0;
+
 // VIN runtime mutable config (copied from FSP-generated const config at init)
 capture_cfg_t OMV_VIN_CFG;
 vin_extended_cfg_t OMV_VIN_CFG_EXTEND;
@@ -62,6 +68,34 @@ static bool s_vin_capture_started = false;
 // 采集流水线开关 (对应 Titan ra8_capture_pipeline)。
 // 关闭时 snapshot 返回前 abort, VIN 不在后台连续采集 —— 用于隔离图像算子基准测试。
 static bool pipeline_enabled = true;
+
+// ---- OMV-DIAG: 分段计时（诊断） --------------------------------------------
+// 每次 ra_csi_snapshot 结束整体写一次，Python 侧 board.snap_us() 读【上一帧】。
+// 只在临界路径上加了 4 次 mp_hal_ticks_us()（SysTick 读数），不影响数据通路。
+// 回退：删除本块 + ra_csi_snapshot() 里所有 OMV-DIAG 标记行 + ra8_capture.h 的声明。
+typedef struct {
+    uint32_t wait;
+    uint32_t copy;
+    uint32_t inval;
+    uint32_t preview;
+    uint32_t total;
+} omv_csi_snap_timing_t;
+
+static volatile omv_csi_snap_timing_t g_snap_timing;
+
+void ra8_csi_get_timing(uint32_t *out) {
+    out[0] = g_snap_timing.wait;
+    out[1] = g_snap_timing.copy;
+    out[2] = g_snap_timing.inval;
+    out[3] = g_snap_timing.preview;
+    out[4] = g_snap_timing.total;
+}
+
+void ra8_vin_get_stats(uint32_t *out) {
+    out[0] = g_vin_interval_ms;
+    out[1] = g_vin_frame_complete;
+    out[2] = g_vin_callback_count;
+}
 
 /* ============================================================================
  * VIN 池环零拷贝（Titan 式）
@@ -307,6 +341,7 @@ static int ra_csi_shutdown(omv_csi_t *csi, int enable) {
 //获取一帧数据 - 轮询帧序列变化, 拷贝最新静态数组到 framebuffer
 static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
     framebuffer_t *fb = csi->fb;
+    const uint32_t t_begin = mp_hal_ticks_us();   // OMV-DIAG
     // 随 framesize 变化 (VGA 640x480x2 = 614400, QVGA 320x240x2 = 153600);
     // 由 omv_csi_set_framesize -> omv_csi_set_framebuffers 保证 buf_size >= 此值。
     // 两档都是 32 的倍数, 与下面按 cache line 做的失效范围一致。
@@ -375,6 +410,7 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
         s_vin_capture_started = true;
     }
 
+    const uint32_t t_wait0 = mp_hal_ticks_us();   // OMV-DIAG
     vbuffer_t *claimed = NULL;
     for (mp_uint_t start = mp_hal_ticks_ms(); ; mp_event_handle_nowait()) {
         claimed = vin_ring_claim(fb);
@@ -393,10 +429,13 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
             return OMV_CSI_ERROR_CAPTURE_TIMEOUT;
         }
     }
+    const uint32_t t_wait1 = mp_hal_ticks_us();   // OMV-DIAG
 
     // DMA 已写进 cached 缓冲：CPU 读取前让缓存里的旧行失效
     uint8_t *data = vin_ring_align(claimed->data);
+    const uint32_t t_inv0 = mp_hal_ticks_us();    // OMV-DIAG
     SCB_InvalidateDCache_by_Addr((uint32_t *) data, (int32_t) frame_size);
+    const uint32_t t_inv1 = mp_hal_ticks_us();    // OMV-DIAG
 
     s_ring_prev = claimed;    // 由 omv_csi_snapshot() 在下次调用前 release
 
@@ -409,6 +448,12 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
     image->size = (uint32_t) frame_size;
     image->pixfmt = csi->pixformat;
     image->data = data;
+
+    g_snap_timing.wait = t_wait1 - t_wait0;
+    g_snap_timing.copy = 0;
+    g_snap_timing.inval = t_inv1 - t_inv0;
+    g_snap_timing.preview = 0;
+    g_snap_timing.total = t_inv1 - t_begin;
 
     // 流水线关闭时本帧用完即停: VIN 回到未启动状态, 不占后台 DMA。
     // 下次 snapshot 会因 s_vin_capture_started=false 重新 CaptureStart。
@@ -465,10 +510,20 @@ void cam_vin_callback(capture_callback_args_t *p_args){
     vin_event_t            event            = (vin_event_t) p_args->event;
     vin_interrupt_status_t interrupt_status = (vin_interrupt_status_t) p_args->interrupt_status;
 
+    // Diagnostics: measure VIN interrupt interval
+    g_vin_callback_count++;
+    uint32_t now = xTaskGetTickCountFromISR();
+    if (g_vin_last_tick != 0) {
+        g_vin_interval_ms = (now - g_vin_last_tick) * portTICK_PERIOD_MS;
+    }
+    g_vin_last_tick = now;
+
     if(event == VIN_EVENT_NOTIFY)
     {
         if (interrupt_status.bits.frame_complete)
         {
+            g_vin_frame_complete++;
+
             // 池环：换缓冲 + 发布完成帧
             vin_ring_isr_frame(p_args->event_status, p_args->p_buffer);
         }

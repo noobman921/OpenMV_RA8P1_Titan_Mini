@@ -537,6 +537,8 @@ void ethosu_get_hw_info(struct ethosu_driver *drv, struct ethosu_hw_info *hw)
     ethosu_dev_get_hw_info(&drv->dev, hw);
 }
 
+volatile uint32_t g_ethosu_wait_us;
+
 int ethosu_wait(struct ethosu_driver *drv, bool block)
 {
     int ret = 0;
@@ -569,7 +571,10 @@ int ethosu_wait(struct ethosu_driver *drv, bool block)
 
         // Wait for interrupt in blocking mode. In non-blocking mode
         // the interrupt has already triggered
+        extern uint32_t mp_hal_ticks_us(void);
+        uint32_t _npu_t0 = mp_hal_ticks_us();
         ret = ethosu_semaphore_take(drv->semaphore, ETHOSU_SEMAPHORE_WAIT_INFERENCE);
+        g_ethosu_wait_us = mp_hal_ticks_us() - _npu_t0;
         if (ret < 0)
         {
             drv->job.result = ETHOSU_JOB_RESULT_TIMEOUT;

@@ -770,8 +770,6 @@ Q(SystemExit)
 
 Q(T)
 
-Q(TAG36H11)
-
 Q(TRANSPOSE)
 
 Q(TextIOWrapper)
@@ -4975,3 +4973,11 @@ Q(zip)
 Q(zoom)
 
 Q(zoom)
+
+Q(ml_us)
+
+Q(snap_us)
+
+Q(vin)
+
+Q(preview_us)

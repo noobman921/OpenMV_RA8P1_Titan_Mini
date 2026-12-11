@@ -94,11 +94,8 @@
 #define JPEG_QUALITY_THRESH     (320 * 240 * 2)
 
 // Low and high JPEG QS.
-// NOTE: jpege AUTO subsampling: q<=35 -> 4:2:0, q<60 -> 4:2:2, q>=60 -> 4:4:4.
-// Preview quality ramps up to HIGH; keep HIGH < 60 so AUTO picks 4:2:2 (faster).
-// HIGH=55 => ~1.3-1.5x faster preview JPEG than 4:4:4@90, still fine visually.
 #define OMV_JPEG_QUALITY_LOW        50
-#define OMV_JPEG_QUALITY_HIGH       55
+#define OMV_JPEG_QUALITY_HIGH       90
 #define OMV_JPEG_QUALITY_THRESHOLD  (1920 * 1080 * 2)
 
 // FB Heap Block Size

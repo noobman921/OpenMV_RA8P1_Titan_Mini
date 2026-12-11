@@ -512,6 +512,13 @@ static void ra8_vm_poll_schedule(void) {
  * 高频访问对象，放 DTCM 才有意义；只靠 SDRAM 池兜底虽能跑，但会明显变慢。 */
 static uint8_t uma_fast_pool[64 * 1024] __attribute__((section(".dtcm_noinit"), aligned(32)));
 
+/* OMV-DIAG: 把 DTCM 快池范围报给 board.mem()，脚本据此校验 UMA_FAST 分配落点。
+ * 回退时删除本函数即可（见 DEBUG_INSTRUMENTATION.md）。 */
+void omv_diag_dtcm_pool(uint32_t *addr, uint32_t *size) {
+    *addr = (uint32_t) (uintptr_t) uma_fast_pool;
+    *size = (uint32_t) sizeof(uma_fast_pool);
+}
+
 /* OpenMV + MicroPython main entry — called from FreeRTOS task */
 void omv_main(void *pvParameters) {
     FSP_PARAMETER_NOT_USED(pvParameters);
@@ -631,7 +638,7 @@ soft_reset:
         extern char __ram_zero$$Limit[];
         uintptr_t sram_b_start = ((uintptr_t) __ram_zero$$Limit + 31u) & ~(uintptr_t) 31u;
         gc_init(MICROPY_HEAP_START, MICROPY_HEAP_END);        /* A: SRAM3+镜像 */
-        gc_add((void *) sram_b_start, (void *) 0x22048000u);  /* B: SRAM0 余量 (arena 扩容后的新边界) */
+        gc_add((void *) sram_b_start, (void *) 0x22048000u);  /* B: SRAM0 余量 (arena 池下界) */
     }
     omv_gc_add_sdram();
 
