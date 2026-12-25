@@ -20,6 +20,13 @@ static volatile uint32_t g_vin_interval_ms = 0;
 capture_cfg_t OMV_VIN_CFG;
 vin_extended_cfg_t OMV_VIN_CFG_EXTEND;
 
+// 每像素字节数：GRAYSCALE(VIN 直接出 8bit Y)=1，其余(RGB565/YUV422)=2。
+// frame_size、framebuffer 池大小、cache 失效长度全都必须用它，否则按 16bpp 去读
+// 8bit 数据会得到"画面被复制/错位"。
+static inline uint32_t ra_csi_bpp(pixformat_t p) {
+    return (p == PIXFORMAT_GRAYSCALE) ? 1u : 2u;
+}
+
 // 把 VIN 的接收几何对齐到**传感器输出尺寸**（framesize 分辨率）。
 // 必须在所有 R_VIN_Open() 之前调用：R_VIN_Open 会把这些字段直接写进寄存器
 // (ra/fsp/src/r_vin/r_vin.c:92-96,125-127)，中间没有缓存，改 struct 即生效。
@@ -60,6 +67,33 @@ static void omv_vin_apply_geometry(omv_csi_t *csi)
 
     OMV_VIN_CFG_EXTEND.conversion_data.uds_clipping_bits.cl_hsize = w;
     OMV_VIN_CFG_EXTEND.conversion_data.uds_clipping_bits.cl_vsize = h;
+}
+
+// 按 pixformat 设置 VIN 输出格式（与几何分开，重开时几何+格式各调一次）。
+// 结构按 pixformat 分支，方便扩展。
+//  · RGB565 : 默认 YCbCr->RGB，16bpp。写入值 == FSP 默认 -> 彩色通路逐字节不变。
+//  · GRAY   : bypass 掉 YCbCr->RGB + YC 分离 + 只出 Y(8bit)。三者必须同时置。
+// （YUV422 已移除：硬件透传顺序与 OpenMV 期望不一致且切换不稳定，暂不支持。）
+static void omv_vin_apply_format(omv_csi_t *csi)
+{
+    pixformat_t pf = (csi != NULL) ? csi->pixformat : PIXFORMAT_RGB565;
+
+    switch (pf) {
+        case PIXFORMAT_GRAYSCALE:
+            OMV_VIN_CFG_EXTEND.input_ctrl.cfg_bits.color_space_convert_bypass = 1;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.data_conversion_mode = VIN_CONVERSION_MODE_YC_SEPARATED;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.yc_transform_mode = VIN_YC_TRANSFORM_MODE_Y;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.output_data_byte_swap = 1;
+            break;
+
+        case PIXFORMAT_RGB565:
+        default:
+            OMV_VIN_CFG_EXTEND.input_ctrl.cfg_bits.color_space_convert_bypass = 0;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.data_conversion_mode = VIN_CONVERSION_MODE_NONE;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.yc_transform_mode = VIN_YC_TRANSFORM_MODE_Y_CBCR;
+            OMV_VIN_CFG_EXTEND.conversion_ctrl.data_mode_bits.output_data_byte_swap = 1;
+            break;
+    }
 }
 
 // 池环模式 VIN 需一次 CaptureStart 启动连续采集; 每次 R_VIN_Open 后需重新启动。
@@ -159,6 +193,30 @@ static void vin_ring_reset(bool return_banks) {
     s_prev_image_valid = false;
 }
 
+/* 关闭采集模块（abort / config 共用）：
+ *   stop_sensor=true 时先让传感器停流——否则 VIN/MIPI 关闭后数据仍灌入接收端，
+ *   重开后的头几帧是坏帧（偶发花屏/撕裂），对齐 Titan camera_close()。
+ * 关闭 VIN 并把挂载的 3 个缓冲还回池、清环状态（s_ring_configured=false）。
+ * 之后下一次 snapshot 会经 vin_ring_open() 完整重开（=“切换状态后重开模块”）。 */
+static int vin_module_close(omv_csi_t *csi, bool stop_sensor) {
+    if (stop_sensor && csi != NULL) {
+        omv_i2c_write_reg(csi->i2c, csi->slv_addr, 0x4202, 2, 0x0F, 1);
+    }
+    s_vin_capture_started = false;
+    if (s_ring_vin_open) {
+        fsp_err_t err = R_VIN_Close(&g_cam_vin_ctrl);
+        s_ring_vin_open = false;
+        if (err != FSP_SUCCESS) {
+            return -1;
+        }
+        vin_ring_reset(true);
+    } else {
+        vin_ring_reset(false);
+    }
+    s_prev_image_valid = false;
+    return 0;
+}
+
 /* 任务线程：把 ready 帧取走并放进 used 队列（与 VIN 中断互斥）。 */
 static vbuffer_t *vin_ring_claim(framebuffer_t *fb) {
     uint32_t primask = __get_PRIMASK();
@@ -223,6 +281,50 @@ static void vin_ring_isr_frame(uint32_t event_status, const uint8_t *p_buffer) {
     s_ring_ready = completed;
 }
 
+/* 完整重开采集模块（从 teardown 后调用）：
+ *   1) 按当前 framesize 配 VIN 几何、按当前 pixformat 配 VIN 输出格式；
+ *   2) 从池里取 3 个 bank 挂到 MB1..MB3（64B 对齐）；
+ *   3) R_VIN_Open。
+ * 成功后置 s_ring_configured=true，之后 snapshot 只需 CaptureStart。
+ * 任何一步失败都 vin_ring_reset(true) 还池，保持状态一致（下次可再重试）。 */
+static int vin_ring_open(omv_csi_t *csi, size_t frame_size) {
+    framebuffer_t *fb = csi->fb;
+
+    omv_vin_apply_geometry(csi);
+    omv_vin_apply_format(csi);
+
+    for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
+        vbuffer_t *b = framebuffer_acquire(fb, FB_FLAG_FREE);
+        if (b == NULL) {
+            vin_ring_reset(true);
+            return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
+        }
+        framebuffer_reset(b);
+        uint8_t *data = vin_ring_align(b->data);
+        if ((size_t) (data - b->data) + frame_size > fb->buf_size) {
+            queue_push(fb->free_queue, b);
+            vin_ring_reset(true);
+            return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
+        }
+        s_ring_banks[i] = b;
+        s_ring_bank_data[i] = data;
+        OMV_VIN_CFG_EXTEND.output_ctrl.image_buffer[i] = data;
+    }
+    OMV_VIN_CFG_EXTEND.output_ctrl.use_runtime_buffer = 0;
+    s_ring_fb = fb;
+    s_ring_frame_bytes = frame_size;
+    s_ring_ready = NULL;
+    s_ring_fault = false;
+    if (R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG) != FSP_SUCCESS) {
+        vin_ring_reset(true);
+        return OMV_CSI_ERROR_CAPTURE_FAILED;
+    }
+    s_ring_vin_open = true;
+    s_ring_configured = true;
+    s_vin_capture_started = false;
+    return 0;
+}
+
 int omv_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags) {
     if (!csi->snapshot) {
         return OMV_CSI_ERROR_CTL_UNSUPPORTED;
@@ -284,48 +386,18 @@ bool ra8_capture_pipeline(int enable) {
 
 //中断一次采集
 static int ra_csi_abort(omv_csi_t *csi, bool fifo_flush, bool in_irq){
-    fsp_err_t err;
-    // 先让传感器停流（Titan titan_camera_close() 同做法）。否则 VIN/MIPI 关闭后
-    // 数据仍持续灌进已关闭的接收端，重开后的头几帧是坏帧，表现为偶发花屏/撕裂。
-    if (csi != NULL) {
-        omv_i2c_write_reg(csi->i2c, csi->slv_addr, 0x4202, 2, 0x0F, 1);
-    }
-    // 只关闭 VIN，把挂载的 3 个缓冲还回池；下次 snapshot 惰性重开
-    if (s_ring_vin_open) {
-        err = R_VIN_Close(&g_cam_vin_ctrl);
-        s_ring_vin_open = false;
-        s_vin_capture_started = false;
-        if (err == FSP_SUCCESS) {
-            vin_ring_reset(true);
-        } else {
-            return -1;
-        }
-    } else {
-        s_vin_capture_started = false;
-        vin_ring_reset(false);
-    }
-    s_prev_image_valid = false;
-    return 0;
+    (void) fifo_flush;
+    (void) in_irq;
+    // 停流 + 关 VIN + 还缓冲；下次 snapshot 经 vin_ring_open() 重开。
+    return vin_module_close(csi, true);
 }
 
-//csi配置
+//csi配置（pixformat/framesize/windowing 变更后由框架调用）
 static int ra_csi_config(omv_csi_t *csi, omv_csi_config_t config){
-    // 配置被延迟到第一次 snapshot（那时 framebuffer 池才按实际 framesize
-    // 分配好）。这里只负责关掉 VIN、把挂载缓冲还回去。
     (void) config;
-    if (s_ring_vin_open) {
-        fsp_err_t err = R_VIN_Close(&g_cam_vin_ctrl);
-        s_ring_vin_open = false;
-        s_vin_capture_started = false;
-        if (err != FSP_SUCCESS) {
-            return -1;
-        }
-        vin_ring_reset(true);
-    } else {
-        s_vin_capture_started = false;
-        vin_ring_reset(false);
-    }
-    return 0;
+    // 配置延迟到第一次 snapshot（那时 framebuffer 池才按新 framesize/bpp 分配好）。
+    // 这里只关 VIN + 还缓冲；改名/重配由下次 snapshot 的 vin_ring_open() 完成。
+    return vin_module_close(csi, false);
 }
 
 static int ra_csi_shutdown(omv_csi_t *csi, int enable) {
@@ -345,15 +417,12 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
     // 随 framesize 变化 (VGA 640x480x2 = 614400, QVGA 320x240x2 = 153600);
     // 由 omv_csi_set_framesize -> omv_csi_set_framebuffers 保证 buf_size >= 此值。
     // 两档都是 32 的倍数, 与下面按 cache line 做的失效范围一致。
-    size_t frame_size = fb->u * fb->v * 2;
+    size_t frame_size = (size_t) fb->u * fb->v * ra_csi_bpp(csi->pixformat);
 
-    // ---- 先保证池 ≥5 帧，再按池地址（惰性）配置 VIN ------------------------
+    // ---- 先保证池 ≥5 帧（尺寸变了就重建，重建前先关 VIN 还缓冲）------------
     if (fb->buf_count < VIN_RING_BUFFERS || fb->buf_size < frame_size + VIN_BUF_ALIGN) {
         if (s_ring_vin_open) {
-            R_VIN_Close(&g_cam_vin_ctrl);
-            s_ring_vin_open = false;
-            s_vin_capture_started = false;
-            vin_ring_reset(true);
+            vin_module_close(csi, false);   // 池要重建：先关 VIN、还缓冲
         }
         if (framebuffer_resize(fb, VIN_RING_BUFFERS, frame_size + VIN_BUF_ALIGN) != 0) {
             return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
@@ -364,37 +433,12 @@ static int ra_csi_snapshot(omv_csi_t *csi, image_t *image, uint32_t flags){
         s_ring_prev = NULL;
     }
 
+    // ---- 需要时完整重开采集模块（几何+格式+挂 bank+Open）------------------
     if (!s_ring_configured) {
-        omv_vin_apply_geometry(csi);
-        for (unsigned i = 0; i < VIN_RING_BANKS; i++) {
-            vbuffer_t *b = framebuffer_acquire(fb, FB_FLAG_FREE);
-            if (b == NULL) {
-                vin_ring_reset(true);
-                return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
-            }
-            framebuffer_reset(b);
-            uint8_t *data = vin_ring_align(b->data);
-            if ((size_t) (data - b->data) + frame_size > fb->buf_size) {
-                queue_push(fb->free_queue, b);
-                vin_ring_reset(true);
-                return OMV_CSI_ERROR_FRAMEBUFFER_ERROR;
-            }
-            s_ring_banks[i] = b;
-            s_ring_bank_data[i] = data;
-            OMV_VIN_CFG_EXTEND.output_ctrl.image_buffer[i] = data;
+        int open_err = vin_ring_open(csi, frame_size);
+        if (open_err != 0) {
+            return open_err;
         }
-        OMV_VIN_CFG_EXTEND.output_ctrl.use_runtime_buffer = 0;
-        s_ring_fb = fb;
-        s_ring_frame_bytes = frame_size;
-        s_ring_ready = NULL;
-        s_ring_fault = false;
-        if (R_VIN_Open(&g_cam_vin_ctrl, &OMV_VIN_CFG) != FSP_SUCCESS) {
-            vin_ring_reset(true);
-            return OMV_CSI_ERROR_CAPTURE_FAILED;
-        }
-        s_ring_vin_open = true;
-        s_ring_configured = true;
-        s_vin_capture_started = false;
     }
 
     // 首次 (或每次 Open 后) 需启动一次连续采集，VIN 自动轮转 buffer
@@ -551,7 +595,7 @@ int omv_csi_set_framebuffers(omv_csi_t *csi, size_t count) {
         return OMV_CSI_ERROR_INVALID_FRAMESIZE;
     }
     size_t frame_size = (size_t) csi->resolution[csi->framesize][0] *
-                        (size_t) csi->resolution[csi->framesize][1] * 2u;
+                        (size_t) csi->resolution[csi->framesize][1] * ra_csi_bpp(csi->pixformat);
     return framebuffer_resize(csi->fb, VIN_RING_BUFFERS, frame_size + VIN_BUF_ALIGN);
 }
 

@@ -60,7 +60,8 @@ static int16_t readout_y = 0;
 static uint16_t readout_w = ACTIVE_SENSOR_WIDTH;
 static uint16_t readout_h = ACTIVE_SENSOR_HEIGHT;
 
-// set_framesize 已 no-op, HTS/VTS 固定用 default_regs 的 proven 值。
+// 帧尺寸只由 set_framesize() 改输出尺寸寄存器(DVPHO/DVPVO); 输入窗口/子采样/
+// 预缩放偏移/HTS/VTS 固定用 default_regs 的 proven 值(见 set_framesize)。
 // static uint16_t hts_target = 0;
 
 // ============================================================================
@@ -340,7 +341,7 @@ static int reset(omv_csi_t *csi) {
     readout_w = ACTIVE_SENSOR_WIDTH;
     readout_h = ACTIVE_SENSOR_HEIGHT;
 
-    // [RGB_TEST] set_framesize 已 no-op, HTS/VTS 固定用 default_regs 值。
+    // 输出尺寸由 set_framesize() 负责; 复位阶段只写 default_regs 的时序(HTS/VTS)。
     // hts_target = 0;
 
     // Reset all registers
@@ -420,12 +421,15 @@ static int calculate_vts(omv_csi_t *csi, uint16_t readout_height) {
 */
 
 static int set_pixformat(omv_csi_t *csi, pixformat_t pixformat) {
-    // [RGB_TEST] 只靠 default_regs 初始化, 不在此改写传感器格式。
-    // 传感器保持 YUV422 (0x4300=0x32, 0x501f=0x00), 与 Titan 一致;
-    // RGB565 由 VIN 的 YCbCr->RGB 转换产生 (见 ports/ra8/omv_csi.c)。
+    // 传感器恒出 YUV422 (0x4300=0x32, 0x501f=0x00)，与 Titan 一致；本采集链只把
+    // 它经 VIN 的 YCbCr->RGB 变成 RGB565（16bpp）。
+    // 原生 8bit 灰度(改 VIN YC 分离)在实测中逐帧交替/画面异常，不可用，故这里
+    // 只接受 RGB565。需要灰度请在脚本里用 img.to_grayscale()（软件转换，零风险）。
     (void) csi;
-    (void) pixformat;
-    return 0;
+    if (pixformat == PIXFORMAT_RGB565 || pixformat == PIXFORMAT_GRAYSCALE) {
+        return 0;
+    }
+    return -1;
 }
 
 static int set_framesize(omv_csi_t *csi, omv_csi_framesize_t framesize) {
